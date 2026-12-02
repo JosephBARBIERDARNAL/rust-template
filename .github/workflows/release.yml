@@ -1,8 +1,6 @@
 name: Release
 
-# Pushing a version tag (`git tag v0.1.0 && git push origin v0.1.0`) builds the
-# game in its `dist` profile (Cargo.toml) for each platform, packs the binary with its `assets/`
-# folder beside it, and publishes the archives as a GitHub release.
+# Pushing a version tag builds and publishes an archive for each target.
 
 on:
   push:
@@ -15,7 +13,10 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: target
     strategy:
       fail-fast: false
       matrix:
@@ -31,58 +32,62 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --profile dist --no-default-features --locked --bin afterward --target ${{ matrix.target }}
-
-      - name: Package
+      - name: Build and package release binary
         shell: bash
+        env:
+          RUST_RELEASE_TARGET: ${{ matrix.target }}
         run: |
-          name="afterward-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp -R src/assets "dist/$name/assets"
-          # The art packs are only cut from (`just sci-fi`, `just vfx`): the
-          # game reads the pieces cut out of them, never the packs.
-          rm -rf "dist/$name/assets/packs"
+          bin_name=$(cargo metadata --locked --no-deps --format-version 1 | jq -ber '
+            [.packages[].targets[] | select(.kind | index("bin")) | .name]
+            | if length == 1 then .[0] else error("expected exactly one binary target") end
+          ')
+          cargo build --release --locked --bin "$bin_name" --target "$RUST_RELEASE_TARGET"
+
+          binary_dir="$CARGO_TARGET_DIR/$RUST_RELEASE_TARGET/release"
+          archive="$bin_name-$RUST_RELEASE_TARGET"
+          mkdir -p dist
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/dist/afterward.exe" "dist/$name/"
-            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+            zip_path="$PWD/dist/$archive.zip"
+            (cd "$binary_dir" && 7z a -tzip "$zip_path" "$bin_name.exe")
           else
-            cp "target/${{ matrix.target }}/dist/afterward" "dist/$name/"
-            (cd dist && tar -czf "$name.tar.gz" "$name")
+            COPYFILE_DISABLE=1 tar -czf "dist/$archive.tar.gz" -C "$binary_dir" "$bin_name"
           fi
-          rm -rf "dist/$name"
 
       - name: Upload archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
 
   release:
     name: Publish release
     needs: build
-    # A manual run only checks that every platform builds.
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !github.event.deleted
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       - name: Download archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -93,5 +98,5 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Afterward $GITHUB_REF_NAME" \
+            --verify-tag \
             --generate-notes
